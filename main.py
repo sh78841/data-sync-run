@@ -580,6 +580,25 @@ def _cs_search_private(tr_sess: requests.Session, title: str, pub_size_str: str)
         }
     return None
 
+def _cs_print_failed_table(failed_rows: list[dict]):
+    if not failed_rows:
+        return
+    name_w = max(len("file_name"), *(len(str(r.get("file_name", ""))) for r in failed_rows))
+    date_w = max(len("date_added_on"), *(len(str(r.get("date_added_on", ""))) for r in failed_rows))
+    sep = f"+-{'-' * name_w}-+-{'-' * date_w}-+"
+    lines = [
+        "\n[CROSS-SEED] Failed / Unmatched Items Table:",
+        sep,
+        f"| {'file_name'.ljust(name_w)} | {'date_added_on'.ljust(date_w)} |",
+        sep,
+    ]
+    for r in failed_rows:
+        fn = str(r.get("file_name") or "")
+        dt = str(r.get("date_added_on") or "")
+        lines.append(f"| {fn.ljust(name_w)} | {dt.ljust(date_w)} |")
+    lines.append(sep)
+    print("\n".join(lines))
+
 def cross_seed_watcher_loop():
     time.sleep(20)
     if not (CROSS_SEED_SB_URL and CROSS_SEED_SB_KEY and PRIVATE_TRACKER_COOKIE):
@@ -593,6 +612,7 @@ def cross_seed_watcher_loop():
     }, pool_size=6)
 
     while True:
+        failed_items: list[dict] = []
         try:
             raw_items = _cs_fetch_false_items(sb_sess)
             active_items = [it for it in raw_items if _cs_is_within_30_days(it.get("date_added_on"))]
@@ -601,6 +621,7 @@ def cross_seed_watcher_loop():
 
             for idx, item in enumerate(active_items, 1):
                 title = item["title"]
+                date_added = item.get("date_added_on") or ""
                 pub_sz = item.get("size_on_public") or "N/A"
                 pub_info = item.get("info") or "N/A"
                 now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -628,7 +649,9 @@ def cross_seed_watcher_loop():
                         )
                     else:
                         _cs_patch_item(sb_sess, item["id"], {"last_checked_at": now_iso})
+                        failed_items.append({"file_name": title, "date_added_on": date_added})
                 except RuntimeError as rl_err:
+                    failed_items.append({"file_name": title, "date_added_on": date_added})
                     send_telegram_msg(
                         f"⚠️ <b>Cross-Seed Paused:</b> {html.escape(str(rl_err))}",
                         bot_token=CROSS_SEED_BOT_TOKEN,
@@ -638,6 +661,7 @@ def cross_seed_watcher_loop():
                     break
                 except Exception as item_err:
                     print(f"[CROSS-SEED] Error on {title}: {item_err}")
+                    failed_items.append({"file_name": title, "date_added_on": date_added})
 
                 if idx < len(active_items):
                     time.sleep(CROSS_SEED_GAP_SECONDS)
@@ -645,6 +669,7 @@ def cross_seed_watcher_loop():
         except Exception as cycle_err:
             print(f"[CROSS-SEED] Cycle error: {cycle_err}")
 
+        _cs_print_failed_table(failed_items)
         time.sleep(CROSS_SEED_CYCLE_SECONDS)
 
 # =====================================================================
