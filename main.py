@@ -1,12 +1,17 @@
 import os
 import glob
 import time
+import datetime
 import hashlib
 import threading
 import sqlite3
 import re
 import gc
+import html
+import urllib.parse
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, UploadFile, File, HTTPException
 import uvicorn
@@ -23,6 +28,31 @@ CURRENT_PUBLIC_IP = None
 TG_BOT_TOKEN = "8403175184:AAFLZY6yHWNb8DxvZ8ZmdZIKw6ZuTebc8aA"
 TG_CHAT_ID = "6519226948"
 
+# Dedicated Cross-Seed Bot & Chat
+CROSS_SEED_BOT_TOKEN = os.environ.get(
+    "CROSS_SEED_BOT_TOKEN",
+    "9028920992:AAESSceWii2a8zU1bplG1u7CokzZwkNZkA4",
+)
+CROSS_SEED_CHAT_ID = os.environ.get("CROSS_SEED_CHAT_ID", TG_CHAT_ID)
+
+# Supabase & Pornolab config (Render Env Vars)
+CROSS_SEED_SB_URL = os.environ.get(
+    "CROSS_SEED_SB_URL",
+    "https://bgyuinewrpmsjfidhspi.supabase.co",
+).rstrip("/")
+CROSS_SEED_SB_KEY = os.environ.get("CROSS_SEED_SB_KEY", "")
+PRIVATE_TRACKER_SEARCH_URL = os.environ.get(
+    "PRIVATE_TRACKER_SEARCH_URL",
+    "https://pornolab.net/forum/tracker.php",
+)
+PRIVATE_TRACKER_COOKIE = os.environ.get("PRIVATE_TRACKER_COOKIE", "")
+PRIVATE_TRACKER_PARAM = os.environ.get("PRIVATE_TRACKER_PARAM", "nm")
+
+CROSS_SEED_CYCLE_SECONDS = 21600  # Har 6 ghante
+CROSS_SEED_GAP_SECONDS = 5.0      # Har torrent ke beech 5s gap
+CROSS_SEED_SIZE_TOLERANCE_GB = 1.5
+CROSS_SEED_MAX_AGE_DAYS = 30      # DB push date (date_added_on) se 30 din baad FALSE auto-skip
+
 TRACKER_INTERVAL_SECONDS = 1800   # 30 mins
 JOB_INTERVAL_SECONDS = 10800      # 3 Hours (10800s)
 DB_FILE = "jobs_cache.db"
@@ -32,6 +62,29 @@ os.makedirs(META_DIR, exist_ok=True)
 
 # CPU metric baseline initialize
 psutil.cpu_percent(interval=None)
+
+
+def _make_isolated_session(headers: dict | None = None, pool_size: int = 10) -> requests.Session:
+    """Har worker ke liye alag connection-pooled session taaki sockets mix na hon."""
+    s = requests.Session()
+    retry = Retry(
+        total=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST", "PATCH"],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+        max_retries=retry,
+    )
+    s.mount("http://", adapter)
+    s.mount("https://", adapter)
+    if headers:
+        s.headers.update(headers)
+    return s
+
 
 # =====================================================================
 # DATABASE & RETENTION (2 DAYS AUTO-PURGE)
@@ -75,19 +128,28 @@ def mark_job_seen(job_id: str, source: str, title: str):
     conn.commit()
     conn.close()
 
-def send_telegram_msg(msg: str):
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TG_CHAT_ID, "text": msg, "parse_mode": "HTML"}
-    for attempt in range(3):
-        try:
-            r = requests.post(url, json=payload, timeout=12)
-            if r.status_code == 200:
-                return True
-            print(f"[TG] Error code: {r.status_code}")
-        except Exception as e:
-            print(f"[TG] Attempt {attempt+1}/3 failed: {e}")
-            time.sleep(2)
-    return False
+def send_telegram_msg(msg: str, bot_token: str = TG_BOT_TOKEN, chat_id: str = TG_CHAT_ID):
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": msg,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    tg_sess = _make_isolated_session(pool_size=4)
+    try:
+        for attempt in range(3):
+            try:
+                r = tg_sess.post(url, json=payload, timeout=12)
+                if r.status_code == 200:
+                    return True
+                print(f"[TG] Error code: {r.status_code} | {r.text[:120]}")
+            except Exception as e:
+                print(f"[TG] Attempt {attempt+1}/3 failed: {e}")
+                time.sleep(2)
+        return False
+    finally:
+        tg_sess.close()
 
 # =====================================================================
 # IP WATCHDOG THREAD (MULTI-SOURCE FALLBACK)
@@ -98,16 +160,20 @@ def get_outbound_ip():
         "https://ifconfig.me/ip",
         "https://icanhazip.com"
     ]
-    for url in services:
-        try:
-            res = requests.get(url, timeout=7)
-            if res.status_code == 200:
-                ip_clean = res.text.strip()
-                if ip_clean and len(ip_clean) <= 45:
-                    return ip_clean
-        except Exception:
-            continue
-    return None
+    ip_sess = _make_isolated_session(pool_size=4)
+    try:
+        for url in services:
+            try:
+                res = ip_sess.get(url, timeout=7)
+                if res.status_code == 200:
+                    ip_clean = res.text.strip()
+                    if ip_clean and len(ip_clean) <= 45:
+                        return ip_clean
+            except Exception:
+                continue
+        return None
+    finally:
+        ip_sess.close()
 
 def ip_watchdog_loop():
     global CURRENT_PUBLIC_IP
@@ -187,8 +253,7 @@ CLIENT_HEADERS = {"User-Agent": "Transmission/3.00"}
 # =====================================================================
 def sync_tracker_loop():
     time.sleep(5)
-    session = requests.Session()
-    session.headers.update(CLIENT_HEADERS)
+    session = _make_isolated_session(CLIENT_HEADERS, pool_size=8)
 
     while True:
         torrent_files = glob.glob(f"{META_DIR}/*.torrent")
@@ -231,30 +296,22 @@ def sync_tracker_loop():
                 if isinstance(file_label, bytes):
                     file_label = file_label.decode('utf-8', errors='ignore')
 
-                # =========================================================
-                # AUTO-EVACUATE RISK EVALUATION
-                # =========================================================
                 try:
                     resp_data = bdecode(resp.content)
                     seeders = resp_data.get('complete', 99)
                     leechers = resp_data.get('incomplete', 0)
 
-                    # Trigger: 2 ya kam seeders aur leecher ghus chuka ho
                     if seeders <= 2 and leechers >= 1:
                         print(f"[SECURITY] Evacuating {file_label[:25]} (Seeders: {seeders}, Leechers: {leechers})")
-                        
-                        # 1. Tracker se silent stop handshake
                         params['event'] = 'stopped'
                         try:
                             session.get(announce_target, params=params, timeout=10)
                         except Exception:
                             pass
-                        
-                        # 2. Local cache se torrent delete
+
                         if os.path.exists(t_file):
                             os.remove(t_file)
 
-                        # 3. Inform via Telegram
                         send_telegram_msg(
                             f"🛡️ <b>Auto-Evacuated Torrent!</b>\n\n"
                             f"📁 <b>File:</b> <code>{file_label[:30]}</code>\n"
@@ -348,7 +405,7 @@ def scrape_internshala(url, category, session, headers):
 def job_hunter_loop():
     init_db()
     time.sleep(15)
-    session = requests.Session()
+    session = _make_isolated_session(pool_size=6)
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"}
     targets = [
         ("Internships", "https://internshala.com/internships/artificial-intelligence-ai,data-science,machine-learning,python-django-internship/"),
@@ -366,10 +423,11 @@ def job_hunter_loop():
 def telegram_poller():
     offset = 0
     time.sleep(5)
+    poll_sess = _make_isolated_session(pool_size=4)
     while True:
         try:
             url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates?offset={offset}&timeout=20"
-            r = requests.get(url, timeout=25).json()
+            r = poll_sess.get(url, timeout=25).json()
             if not r.get("ok"):
                 time.sleep(5)
                 continue
@@ -404,6 +462,192 @@ def telegram_poller():
             time.sleep(5)
 
 # =====================================================================
+# THREAD 4: CROSS-SEED WATCHER (6h CYCLE, 5s GAP, 30-DAY WINDOW)
+# =====================================================================
+def _cs_sb_headers() -> dict:
+    return {
+        "apikey": CROSS_SEED_SB_KEY,
+        "Authorization": f"Bearer {CROSS_SEED_SB_KEY}",
+        "Content-Type": "application/json",
+    }
+
+def _cs_is_within_30_days(date_added_str: str | None) -> bool:
+    if not date_added_str:
+        return True
+    try:
+        added_dt = datetime.datetime.strptime(date_added_str.strip(), "%d/%m/%Y").date()
+        today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+        return (today_utc - added_dt).days <= CROSS_SEED_MAX_AGE_DAYS
+    except Exception:
+        return True
+
+def _cs_parse_gb(s):
+    if not s:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)", str(s), re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val / 1024.0 if m.group(2).lower().startswith("m") else val
+
+def _cs_code_matches(title_code: str, text: str) -> bool:
+    clean_code = re.sub(r"[^A-Z0-9]", "", title_code.upper())
+    compact_text = re.sub(r"[^A-Z0-9]", "", text.upper())
+    pattern = r"(?<![A-Z0-9])" + re.escape(title_code.upper()).replace("-", r"[-_ ]?") + r"(?![A-Z0-9])"
+    return bool(re.search(pattern, text.upper()) or (clean_code and clean_code in compact_text))
+
+def _cs_fetch_false_items(sb_sess: requests.Session) -> list[dict]:
+    items, offset = [], 0
+    while True:
+        url = (
+            f"{CROSS_SEED_SB_URL}/rest/v1/cross_seed_items"
+            f"?found_in_private=eq.false"
+            f"&select=id,title,size_on_public,duration,date_added_on,info"
+            f"&order=id.asc&limit=200&offset={offset}"
+        )
+        r = sb_sess.get(url, timeout=20)
+        r.raise_for_status()
+        batch = r.json()
+        if not batch:
+            break
+        items.extend(batch)
+        if len(batch) < 200:
+            break
+        offset += 200
+    return items
+
+def _cs_patch_item(sb_sess: requests.Session, row_id: int, data: dict):
+    url = f"{CROSS_SEED_SB_URL}/rest/v1/cross_seed_items?id=eq.{row_id}"
+    sb_sess.patch(
+        url,
+        headers={**_cs_sb_headers(), "Prefer": "return=minimal"},
+        json=data,
+        timeout=20,
+    ).raise_for_status()
+
+def _cs_inspect_topic(tr_sess: requests.Session, topic_url: str) -> str:
+    try:
+        r = tr_sess.get(topic_url, timeout=25)
+        if r.status_code != 200:
+            return f"Topic HTTP {r.status_code}"
+        soup = BeautifulSoup(r.text, "html.parser")
+        body = soup.select_one("div.post_body") or soup.select_one("td.message") or soup
+        lines = [ln.strip() for ln in body.get_text("\n", strip=True).splitlines() if ln.strip()]
+        picked = [ln for ln in lines if re.match(r"^(Duration|Video|Audio|Codec|Resolution|Bitrate)\s*[:\-]", ln, re.I)]
+        if picked:
+            return "\n".join(picked[:6])
+        m = re.search(r"((?:MPEG4|H\.?264|H264|HEVC|H\.?265|AVC)[^\n]{4,100})", "\n".join(lines), re.I)
+        return m.group(1).strip() if m else "Video specs not listed"
+    except Exception as e:
+        return f"Topic error: {e}"
+
+def _cs_search_private(tr_sess: requests.Session, title: str, pub_size_str: str) -> dict | None:
+    r = tr_sess.get(PRIVATE_TRACKER_SEARCH_URL, params={PRIVATE_TRACKER_PARAM: title}, timeout=25)
+    if r.status_code == 429:
+        raise RuntimeError("Rate-limited (HTTP 429)")
+    if r.status_code in (401, 403):
+        raise RuntimeError(f"Tracker auth HTTP {r.status_code}")
+    if r.status_code != 200:
+        return None
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    rows = soup.select("tr.tCenter") or soup.select("table tr")
+    pub_gb = _cs_parse_gb(pub_size_str)
+
+    for row in rows:
+        row_txt = row.get_text(" ", strip=True)
+        if not _cs_code_matches(title, row_txt):
+            continue
+        link_el = row.select_one("a.tLink") or row.select_one("a[href*='viewtopic']") or row.select_one("a[href*='torrent']")
+        if not link_el:
+            continue
+
+        m_sz = re.search(r"(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)", row_txt, re.I)
+        priv_sz = f"{m_sz.group(1)} {m_sz.group(2)}" if m_sz else "Unknown"
+        priv_gb = _cs_parse_gb(priv_sz)
+
+        if pub_gb is not None and priv_gb is not None:
+            if abs(priv_gb - pub_gb) > CROSS_SEED_SIZE_TOLERANCE_GB:
+                continue
+
+        topic_url = urllib.parse.urljoin(PRIVATE_TRACKER_SEARCH_URL, link_el.get("href", ""))
+        time.sleep(1.5)
+        priv_info = _cs_inspect_topic(tr_sess, topic_url)
+        return {
+            "private_size": priv_sz,
+            "private_video_info": priv_info,
+            "private_tracker_link": topic_url,
+        }
+    return None
+
+def cross_seed_watcher_loop():
+    time.sleep(20)
+    if not (CROSS_SEED_SB_URL and CROSS_SEED_SB_KEY and PRIVATE_TRACKER_COOKIE):
+        print("[CROSS-SEED] Missing CROSS_SEED_SB_KEY or PRIVATE_TRACKER_COOKIE; standby.")
+        return
+
+    sb_sess = _make_isolated_session(_cs_sb_headers(), pool_size=6)
+    tr_sess = _make_isolated_session({
+        "Cookie": PRIVATE_TRACKER_COOKIE,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    }, pool_size=6)
+
+    while True:
+        try:
+            raw_items = _cs_fetch_false_items(sb_sess)
+            active_items = [it for it in raw_items if _cs_is_within_30_days(it.get("date_added_on"))]
+            expired_count = len(raw_items) - len(active_items)
+            print(f"[CROSS-SEED] 6h cycle started: {len(active_items)} active FALSE items ({expired_count} >30d skipped).")
+
+            for idx, item in enumerate(active_items, 1):
+                title = item["title"]
+                pub_sz = item.get("size_on_public") or "N/A"
+                pub_info = item.get("info") or "N/A"
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+                try:
+                    match = _cs_search_private(tr_sess, title, pub_sz)
+                    if match:
+                        _cs_patch_item(sb_sess, item["id"], {
+                            "found_in_private": True,
+                            "private_size": match["private_size"],
+                            "private_video_info": match["private_video_info"],
+                            "private_tracker_link": match["private_tracker_link"],
+                            "last_checked_at": now_iso,
+                        })
+                        send_telegram_msg(
+                            f"🎯 <b>Match Found: {html.escape(title)}</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━\n"
+                            f"📦 <b>Public Size  :</b> {html.escape(pub_sz)}\n"
+                            f"🎞️ <b>Public Info  :</b>\n<code>{html.escape(pub_info)}</code>\n\n"
+                            f"🔒 <b>Private Size :</b> {html.escape(match['private_size'])}\n"
+                            f"🎬 <b>Private Info :</b>\n<code>{html.escape(match['private_video_info'])}</code>\n\n"
+                            f"🔗 <b>Topic Link   :</b> {html.escape(match['private_tracker_link'])}",
+                            bot_token=CROSS_SEED_BOT_TOKEN,
+                            chat_id=CROSS_SEED_CHAT_ID,
+                        )
+                    else:
+                        _cs_patch_item(sb_sess, item["id"], {"last_checked_at": now_iso})
+                except RuntimeError as rl_err:
+                    send_telegram_msg(
+                        f"⚠️ <b>Cross-Seed Paused:</b> {html.escape(str(rl_err))}",
+                        bot_token=CROSS_SEED_BOT_TOKEN,
+                        chat_id=CROSS_SEED_CHAT_ID,
+                    )
+                    time.sleep(600)
+                    break
+                except Exception as item_err:
+                    print(f"[CROSS-SEED] Error on {title}: {item_err}")
+
+                if idx < len(active_items):
+                    time.sleep(CROSS_SEED_GAP_SECONDS)
+
+        except Exception as cycle_err:
+            print(f"[CROSS-SEED] Cycle error: {cycle_err}")
+
+        time.sleep(CROSS_SEED_CYCLE_SECONDS)
+
+# =====================================================================
 # FASTAPI ENDPOINTS
 # =====================================================================
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -434,6 +678,7 @@ def start_all():
     threading.Thread(target=job_hunter_loop, daemon=True).start()
     threading.Thread(target=ip_watchdog_loop, daemon=True).start()
     threading.Thread(target=telegram_poller, daemon=True).start()
+    threading.Thread(target=cross_seed_watcher_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
