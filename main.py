@@ -62,6 +62,11 @@ TORRENT_DL_DAILY_CAP = 40             # 10 slots daily reserve/freeleech ke liye
 TORRENT_DL_GAP_SECONDS = 2.0
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
+# 30-Min Post-Deploy New-Only Tracker Scraper (RSS Jugaad)
+SCRAPE_NEW_INTERVAL_SECONDS = 1800     # Har 30 mins
+SCRAPE_SEED_EXISTING_ON_BOOT = True    # Deploy ke waqt jo pehle se hai usko silent baseline mark kare
+DEPLOY_BOOT_TIME = time.time()
+
 TRACKER_INTERVAL_SECONDS = 1800       # 30 mins
 JOB_INTERVAL_SECONDS = 10800          # 3 Hours (10800s)
 DB_FILE = "jobs_cache.db"
@@ -69,6 +74,7 @@ META_DIR = "meta_cache"
 
 os.makedirs(META_DIR, exist_ok=True)
 _DL_BATCH_LOCK = threading.Lock()
+_DB_LOCK = threading.Lock()
 
 # CPU metric baseline initialize
 psutil.cpu_percent(interval=None)
@@ -97,46 +103,85 @@ def _make_isolated_session(headers: dict | None = None, pool_size: int = 10) -> 
 
 
 # =====================================================================
-# DATABASE & RETENTION (2 DAYS AUTO-PURGE)
+# DATABASE & RETENTION (SQLITE FOR JOBS & NEW-SCRAPER DEDUPE)
 # =====================================================================
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS seen_jobs (
-            job_id TEXT PRIMARY KEY,
-            source TEXT,
-            title TEXT,
-            posted_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
-    conn.close()
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS seen_jobs (
+                job_id TEXT PRIMARY KEY,
+                source TEXT,
+                title TEXT,
+                posted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS seen_rss (
+                item_key TEXT PRIMARY KEY,
+                title TEXT,
+                seen_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+        conn.close()
 
 def cleanup_old_seen_jobs():
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
-        c.execute("DELETE FROM seen_jobs WHERE posted_at < datetime('now', '-2 days')")
-        conn.commit()
-        conn.close()
+        with _DB_LOCK:
+            conn = sqlite3.connect(DB_FILE)
+            c = conn.cursor()
+            c.execute("DELETE FROM seen_jobs WHERE posted_at < datetime('now', '-2 days')")
+            conn.commit()
+            conn.close()
     except Exception as e:
         print(f"[DB-CLEAN] Error: {e}")
 
+def cleanup_old_seen_rss():
+    try:
+        with _DB_LOCK:
+            conn = sqlite3.connect(DB_FILE)
+            c = conn.cursor()
+            c.execute("DELETE FROM seen_rss WHERE seen_at < datetime('now', '-3 days')")
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        print(f"[RSS-DB-CLEAN] Error: {e}")
+
 def is_job_seen(job_id: str) -> bool:
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM seen_jobs WHERE job_id = ?", (job_id,))
-    row = c.fetchone()
-    conn.close()
-    return row is not None
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT 1 FROM seen_jobs WHERE job_id = ?", (job_id,))
+        row = c.fetchone()
+        conn.close()
+        return row is not None
 
 def mark_job_seen(job_id: str, source: str, title: str):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO seen_jobs (job_id, source, title) VALUES (?, ?, ?)", (job_id, source, title))
-    conn.commit()
-    conn.close()
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO seen_jobs (job_id, source, title) VALUES (?, ?, ?)", (job_id, source, title))
+        conn.commit()
+        conn.close()
+
+def is_rss_seen(item_key: str) -> bool:
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT 1 FROM seen_rss WHERE item_key = ?", (item_key,))
+        row = c.fetchone()
+        conn.close()
+        return row is not None
+
+def mark_rss_seen(item_key: str, title: str):
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO seen_rss (item_key, title) VALUES (?, ?)", (item_key, title))
+        conn.commit()
+        conn.close()
 
 def send_telegram_msg(msg: str, bot_token: str = TG_BOT_TOKEN, chat_id: str = TG_CHAT_ID):
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -635,7 +680,6 @@ def _cs_report_failed_table(failed_rows: list[dict]):
     table_str = _cs_build_failed_table_text(failed_rows)
     print(f"\n[CROSS-SEED] Failed / Unmatched Items Table:\n{table_str}")
 
-    # Send chunks to Telegram so long tables never exceed message length limits
     header = f"📋 <b>Unmatched / Failed Items ({len(failed_rows)})</b>\n<pre>"
     footer = "</pre>"
     chunk_lines = []
@@ -663,6 +707,7 @@ def _cs_report_failed_table(failed_rows: list[dict]):
         )
 
 def cross_seed_watcher_loop():
+    print("[CROSS-SEED] Worker thread initialized (20s boot delay).")
     time.sleep(20)
     if not (CROSS_SEED_SB_URL and CROSS_SEED_SB_KEY and PRIVATE_TRACKER_COOKIE):
         print("[CROSS-SEED] Missing CROSS_SEED_SB_KEY or PRIVATE_TRACKER_COOKIE; standby.")
@@ -733,6 +778,7 @@ def cross_seed_watcher_loop():
             print(f"[CROSS-SEED] Cycle error: {cycle_err}")
 
         _cs_report_failed_table(failed_items)
+        print(f"[CROSS-SEED] Cycle finished (unmatched: {len(failed_items)}). Sleeping {CROSS_SEED_CYCLE_SECONDS}s.")
         gc.collect()
         time.sleep(CROSS_SEED_CYCLE_SECONDS)
 
@@ -875,6 +921,7 @@ def _tdl_run_batch():
 
             candidates = _tdl_fetch_true_items(sb_sess, limit=remaining_quota)
             if not candidates:
+                print(f"[TORRENT-DL] Check complete: 0 TRUE items pending | Used today: {already_done}/{TORRENT_DL_DAILY_CAP}.")
                 return
 
             print(f"[TORRENT-DL] Starting batch: {len(candidates)} candidate(s) | Used today: {already_done}/{TORRENT_DL_DAILY_CAP}.")
@@ -911,9 +958,10 @@ def _tdl_run_batch():
                         print(f"[TORRENT-DL] Download HTTP {r_dl.status_code} on {title} (kept in DB).")
                         continue
 
+                    cd_header = r_dl.headers.get("Content-Disposition")
                     payload_bytes = r_dl.content
                     del r_dl
-                    # Verify valid bencoded .torrent dict
+
                     meta_obj = bdecode(payload_bytes)
                     if not isinstance(meta_obj, dict) or "info" not in meta_obj:
                         print(f"[TORRENT-DL] Invalid bencode structure on {title} (kept in DB).")
@@ -921,13 +969,12 @@ def _tdl_run_batch():
                         continue
                     del meta_obj
 
-                    fname = _tdl_extract_filename(None, title)
+                    fname = _tdl_extract_filename(cd_header, title)
                     fpath = os.path.join(work_dir, fname)
                     with open(fpath, "wb") as f:
                         f.write(payload_bytes)
                     del payload_bytes
 
-                    # 1) Log in dont_download table, 2) Delete from cross_seed_items
                     _tdl_record_dont_download(sb_sess, title)
                     _tdl_delete_true_row(sb_sess, row_id)
                     saved_paths.append(fpath)
@@ -971,6 +1018,7 @@ def _tdl_run_batch():
             gc.collect()
 
 def auto_torrent_downloader_loop():
+    print("[TORRENT-DL] Worker thread initialized (30s boot delay).")
     time.sleep(30)
     if not (CROSS_SEED_SB_URL and CROSS_SEED_SB_KEY and PRIVATE_TRACKER_COOKIE):
         print("[TORRENT-DL] Missing CROSS_SEED_SB_KEY or PRIVATE_TRACKER_COOKIE; standby.")
@@ -979,6 +1027,108 @@ def auto_torrent_downloader_loop():
     while True:
         _tdl_run_batch()
         time.sleep(TORRENT_DL_POLL_SECONDS)
+
+# =====================================================================
+# THREAD 6: 30-MIN NEW-ONLY TRACKER SCRAPER (POST-DEPLOY ONLY, RAM-SAFE)
+# =====================================================================
+def _new_extract_items(base_url: str, html_text: str) -> list[tuple[str, str, str]]:
+    """Returns list of (unique_key, title, topic_url) from tracker listing rows."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    results: list[tuple[str, str, str]] = []
+    seen_in_page: set[str] = set()
+
+    rows = soup.select("tr.tCenter") or soup.select("table tr")
+    for row in rows:
+        link_el = row.select_one("a.tLink") or row.select_one("a[href*='viewtopic']")
+        if not link_el:
+            continue
+
+        title = link_el.get_text(" ", strip=True)
+        href = (link_el.get("href") or "").strip()
+        if not title or not href:
+            continue
+
+        full_url = urllib.parse.urljoin(base_url, href)
+        topic_match = re.search(r"[?&]t=(\d+)", full_url)
+        raw_id = f"topic_{topic_match.group(1)}" if topic_match else full_url
+        key = hashlib.sha256(raw_id.encode("utf-8", errors="ignore")).hexdigest()[:32]
+
+        if key in seen_in_page:
+            continue
+        seen_in_page.add(key)
+        results.append((key, title, full_url))
+
+    del soup, rows
+    return results
+
+def new_tracker_scraper_loop():
+    init_db()
+    print(f"[NEW-SCRAPER] Worker thread initialized (30m interval, boot={int(DEPLOY_BOOT_TIME)}).")
+    time.sleep(40)
+
+    if not (PRIVATE_TRACKER_SEARCH_URL and PRIVATE_TRACKER_COOKIE):
+        print("[NEW-SCRAPER] Missing PRIVATE_TRACKER_SEARCH_URL or PRIVATE_TRACKER_COOKIE; standby.")
+        return
+
+    tr_sess = _make_isolated_session({
+        "Cookie": PRIVATE_TRACKER_COOKIE,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    }, pool_size=3)
+
+    baseline_seeded = not SCRAPE_SEED_EXISTING_ON_BOOT
+
+    while True:
+        cleanup_old_seen_rss()
+        try:
+            r = tr_sess.get(PRIVATE_TRACKER_SEARCH_URL, params={"o": "10", "s": "2"}, timeout=25)
+            if r.status_code == 429:
+                print("[NEW-SCRAPER] Rate-limited (HTTP 429); sleeping 10m.")
+                del r
+                gc.collect()
+                time.sleep(600)
+                continue
+
+            if r.status_code == 200 and r.text:
+                items = _new_extract_items(PRIVATE_TRACKER_SEARCH_URL, r.text)
+                del r
+
+                if not baseline_seeded:
+                    seeded_cnt = 0
+                    for key, title, _ in items:
+                        if not is_rss_seen(key):
+                            mark_rss_seen(key, title)
+                            seeded_cnt += 1
+                    baseline_seeded = True
+                    print(f"[NEW-SCRAPER] Post-deploy baseline set ({seeded_cnt} existing items ignored; only newer items will alert).")
+                    del items
+                    gc.collect()
+                    time.sleep(SCRAPE_NEW_INTERVAL_SECONDS)
+                    continue
+
+                new_sent = 0
+                for key, title, topic_url in reversed(items):
+                    if is_rss_seen(key):
+                        continue
+                    msg = (
+                        f"🆕 <b>New Tracker Item (Post-Deploy)</b>\n"
+                        f"🎬 <b>Title:</b> <code>{html.escape(title)}</code>\n"
+                        f"🔗 <b>Link:</b> {html.escape(topic_url)}"
+                    )
+                    if send_telegram_msg(msg, bot_token=CROSS_SEED_BOT_TOKEN, chat_id=CROSS_SEED_CHAT_ID):
+                        mark_rss_seen(key, title)
+                        new_sent += 1
+                        time.sleep(1.0)
+
+                print(f"[NEW-SCRAPER] 30m check complete: {len(items)} scanned, {new_sent} new sent.")
+                del items
+            else:
+                print(f"[NEW-SCRAPER] HTTP {r.status_code}")
+                del r
+        except Exception as e:
+            print(f"[NEW-SCRAPER] Error: {e}")
+
+        gc.collect()
+        time.sleep(SCRAPE_NEW_INTERVAL_SECONDS)
 
 # =====================================================================
 # FASTAPI ENDPOINTS
@@ -1013,6 +1163,7 @@ def start_all():
     threading.Thread(target=telegram_poller, daemon=True).start()
     threading.Thread(target=cross_seed_watcher_loop, daemon=True).start()
     threading.Thread(target=auto_torrent_downloader_loop, daemon=True).start()
+    threading.Thread(target=new_tracker_scraper_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
