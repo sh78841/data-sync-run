@@ -1,6 +1,7 @@
 import os
 import glob
 import time
+import shutil
 import datetime
 import hashlib
 import threading
@@ -8,7 +9,9 @@ import sqlite3
 import re
 import gc
 import html
+import zipfile
 import urllib.parse
+from zoneinfo import ZoneInfo
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -48,17 +51,24 @@ PRIVATE_TRACKER_SEARCH_URL = os.environ.get(
 PRIVATE_TRACKER_COOKIE = os.environ.get("PRIVATE_TRACKER_COOKIE", "")
 PRIVATE_TRACKER_PARAM = os.environ.get("PRIVATE_TRACKER_PARAM", "nm")
 
-CROSS_SEED_CYCLE_SECONDS = 21600  # Har 6 ghante
-CROSS_SEED_GAP_SECONDS = 5.0      # Har torrent ke beech 5s gap
+CROSS_SEED_CYCLE_SECONDS = 21600      # Har 6 ghante
+CROSS_SEED_GAP_SECONDS = 5.0          # Har torrent ke beech 5s gap
 CROSS_SEED_SIZE_TOLERANCE_GB = 1.5
-CROSS_SEED_MAX_AGE_DAYS = 30      # DB push date (date_added_on) se 30 din baad FALSE auto-skip
+CROSS_SEED_MAX_AGE_DAYS = 30          # DB push date (date_added_on) se 30 din baad FALSE auto-skip
 
-TRACKER_INTERVAL_SECONDS = 1800   # 30 mins
-JOB_INTERVAL_SECONDS = 10800      # 3 Hours (10800s)
+# Auto .torrent downloader (40/day IST 09:00 AM reset, skip last Fri & last Sat)
+TORRENT_DL_POLL_SECONDS = 900         # Har 15 min mein quota/queue check (RAM-light)
+TORRENT_DL_DAILY_CAP = 40             # 10 slots daily reserve/freeleech ke liye safe
+TORRENT_DL_GAP_SECONDS = 2.0
+IST_TZ = ZoneInfo("Asia/Kolkata")
+
+TRACKER_INTERVAL_SECONDS = 1800       # 30 mins
+JOB_INTERVAL_SECONDS = 10800          # 3 Hours (10800s)
 DB_FILE = "jobs_cache.db"
 META_DIR = "meta_cache"
 
 os.makedirs(META_DIR, exist_ok=True)
+_DL_BATCH_LOCK = threading.Lock()
 
 # CPU metric baseline initialize
 psutil.cpu_percent(interval=None)
@@ -71,7 +81,7 @@ def _make_isolated_session(headers: dict | None = None, pool_size: int = 10) -> 
         total=3,
         backoff_factor=1.5,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST", "PATCH"],
+        allowed_methods=["GET", "POST", "PATCH", "DELETE"],
         raise_on_status=False,
     )
     adapter = HTTPAdapter(
@@ -146,6 +156,29 @@ def send_telegram_msg(msg: str, bot_token: str = TG_BOT_TOKEN, chat_id: str = TG
                 print(f"[TG] Error code: {r.status_code} | {r.text[:120]}")
             except Exception as e:
                 print(f"[TG] Attempt {attempt+1}/3 failed: {e}")
+                time.sleep(2)
+        return False
+    finally:
+        tg_sess.close()
+
+def send_telegram_document(file_path: str, caption: str, bot_token: str = CROSS_SEED_BOT_TOKEN, chat_id: str = CROSS_SEED_CHAT_ID) -> bool:
+    url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+    tg_sess = _make_isolated_session(pool_size=2)
+    try:
+        for attempt in range(3):
+            try:
+                with open(file_path, "rb") as f:
+                    r = tg_sess.post(
+                        url,
+                        data={"chat_id": chat_id, "caption": caption[:1024]},
+                        files={"document": (os.path.basename(file_path), f, "application/zip")},
+                        timeout=60,
+                    )
+                if r.status_code == 200:
+                    return True
+                print(f"[TG-DOC] Error code: {r.status_code} | {r.text[:150]}")
+            except Exception as e:
+                print(f"[TG-DOC] Attempt {attempt+1}/3 failed: {e}")
                 time.sleep(2)
         return False
     finally:
@@ -580,14 +613,11 @@ def _cs_search_private(tr_sess: requests.Session, title: str, pub_size_str: str)
         }
     return None
 
-def _cs_print_failed_table(failed_rows: list[dict]):
-    if not failed_rows:
-        return
+def _cs_build_failed_table_text(failed_rows: list[dict]) -> str:
     name_w = max(len("file_name"), *(len(str(r.get("file_name", ""))) for r in failed_rows))
     date_w = max(len("date_added_on"), *(len(str(r.get("date_added_on", ""))) for r in failed_rows))
     sep = f"+-{'-' * name_w}-+-{'-' * date_w}-+"
     lines = [
-        "\n[CROSS-SEED] Failed / Unmatched Items Table:",
         sep,
         f"| {'file_name'.ljust(name_w)} | {'date_added_on'.ljust(date_w)} |",
         sep,
@@ -597,7 +627,40 @@ def _cs_print_failed_table(failed_rows: list[dict]):
         dt = str(r.get("date_added_on") or "")
         lines.append(f"| {fn.ljust(name_w)} | {dt.ljust(date_w)} |")
     lines.append(sep)
-    print("\n".join(lines))
+    return "\n".join(lines)
+
+def _cs_report_failed_table(failed_rows: list[dict]):
+    if not failed_rows:
+        return
+    table_str = _cs_build_failed_table_text(failed_rows)
+    print(f"\n[CROSS-SEED] Failed / Unmatched Items Table:\n{table_str}")
+
+    # Send chunks to Telegram so long tables never exceed message length limits
+    header = f"📋 <b>Unmatched / Failed Items ({len(failed_rows)})</b>\n<pre>"
+    footer = "</pre>"
+    chunk_lines = []
+    current_len = len(header) + len(footer)
+
+    for ln in table_str.splitlines():
+        add_len = len(ln) + 1
+        if chunk_lines and current_len + add_len > 3900:
+            send_telegram_msg(
+                header + "\n".join(chunk_lines) + footer,
+                bot_token=CROSS_SEED_BOT_TOKEN,
+                chat_id=CROSS_SEED_CHAT_ID,
+            )
+            chunk_lines = [ln]
+            current_len = len(header) + len(footer) + add_len
+        else:
+            chunk_lines.append(ln)
+            current_len += add_len
+
+    if chunk_lines:
+        send_telegram_msg(
+            header + "\n".join(chunk_lines) + footer,
+            bot_token=CROSS_SEED_BOT_TOKEN,
+            chat_id=CROSS_SEED_CHAT_ID,
+        )
 
 def cross_seed_watcher_loop():
     time.sleep(20)
@@ -669,8 +732,253 @@ def cross_seed_watcher_loop():
         except Exception as cycle_err:
             print(f"[CROSS-SEED] Cycle error: {cycle_err}")
 
-        _cs_print_failed_table(failed_items)
+        _cs_report_failed_table(failed_items)
+        gc.collect()
         time.sleep(CROSS_SEED_CYCLE_SECONDS)
+
+# =====================================================================
+# THREAD 5: AUTO .TORRENT DOWNLOADER (40/DAY IST 09:00 RESET, SKIP LAST FRI/SAT)
+# =====================================================================
+def _tdl_ist_quota_start_utc_iso(now_ist: datetime.datetime | None = None) -> str:
+    """Aaj ke 09:00 AM IST quota cycle ka start timestamp UTC ISO mein."""
+    dt = now_ist or datetime.datetime.now(IST_TZ)
+    cycle_start_ist = dt.replace(hour=9, minute=0, second=0, microsecond=0)
+    if dt < cycle_start_ist:
+        cycle_start_ist = cycle_start_ist - datetime.timedelta(days=1)
+    return cycle_start_ist.astimezone(datetime.timezone.utc).isoformat()
+
+def _tdl_is_last_friday_or_saturday_ist(now_ist: datetime.datetime | None = None) -> tuple[bool, str]:
+    """Har mahine ke last Saturday aur uske theek pehle wale Friday par True."""
+    d = (now_ist or datetime.datetime.now(IST_TZ)).date()
+    next_month_first = datetime.date(d.year + (1 if d.month == 12 else 0), 1 if d.month == 12 else d.month + 1, 1)
+    last_day_of_month = next_month_first - datetime.timedelta(days=1)
+    offset_to_sat = (last_day_of_month.weekday() - 5) % 7
+    last_sat = last_day_of_month - datetime.timedelta(days=offset_to_sat)
+    last_fri = last_sat - datetime.timedelta(days=1)
+    if d == last_sat:
+        return True, f"Last Saturday ({d.isoformat()} IST)"
+    if d == last_fri:
+        return True, f"Friday before Last Saturday ({d.isoformat()} IST)"
+    return False, ""
+
+def _tdl_count_downloaded_since(sb_sess: requests.Session, start_utc_iso: str) -> int:
+    encoded_ts = urllib.parse.quote(start_utc_iso, safe="")
+    url = f"{CROSS_SEED_SB_URL}/rest/v1/dont_download?select=title&downloaded_at=gte.{encoded_ts}"
+    headers = {**_cs_sb_headers(), "Prefer": "count=exact", "Range": "0-0"}
+    r = sb_sess.get(url, headers=headers, timeout=20)
+    r.raise_for_status()
+    cr = r.headers.get("Content-Range", "")
+    if "/" in cr:
+        total_part = cr.split("/")[-1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    return len(r.json())
+
+def _tdl_count_remaining_true_items(sb_sess: requests.Session) -> int:
+    url = f"{CROSS_SEED_SB_URL}/rest/v1/cross_seed_items?select=id&found_in_private=eq.true"
+    headers = {**_cs_sb_headers(), "Prefer": "count=exact", "Range": "0-0"}
+    r = sb_sess.get(url, headers=headers, timeout=20)
+    r.raise_for_status()
+    cr = r.headers.get("Content-Range", "")
+    if "/" in cr:
+        total_part = cr.split("/")[-1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    return len(r.json())
+
+def _tdl_fetch_true_items(sb_sess: requests.Session, limit: int) -> list[dict]:
+    if limit <= 0:
+        return []
+    url = (
+        f"{CROSS_SEED_SB_URL}/rest/v1/cross_seed_items"
+        f"?found_in_private=eq.true"
+        f"&select=id,title,private_tracker_link"
+        f"&order=id.asc&limit={limit}"
+    )
+    r = sb_sess.get(url, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def _tdl_extract_torrent_url(topic_url: str, html_text: str) -> str | None:
+    soup = BeautifulSoup(html_text, "html.parser")
+    # F12 selector: <a href="dl.php?t=..." class="dl-stub dl-link">
+    for sel in ["a.dl-link[href*='dl.php']", "a.dl-stub[href*='dl.php']", "a[href*='dl.php']"]:
+        el = soup.select_one(sel)
+        if el and el.get("href"):
+            return urllib.parse.urljoin(topic_url, el["href"].strip())
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if href and (href.lower().endswith(".torrent") or "/download" in href.lower()):
+            return urllib.parse.urljoin(topic_url, href)
+    return None
+
+def _tdl_safe_filename(name: str, fallback: str) -> str:
+    raw = name or fallback
+    clean = re.sub(r'[\\/:*?"<>|]+', "_", raw).strip()
+    clean = clean or "torrent_item"
+    return clean if clean.lower().endswith(".torrent") else f"{clean}.torrent"
+
+def _tdl_extract_filename(cd_header: str | None, title: str) -> str:
+    if cd_header:
+        m = re.search(r"filename\*?=(?:UTF-8''|\"?)([^\";\r\n]+)", cd_header, re.I)
+        if m:
+            return _tdl_safe_filename(urllib.parse.unquote(m.group(1).strip().strip('"')), title)
+    return _tdl_safe_filename(title, "torrent_item")
+
+def _tdl_record_dont_download(sb_sess: requests.Session, title: str):
+    url = f"{CROSS_SEED_SB_URL}/rest/v1/dont_download?on_conflict=title"
+    r = sb_sess.post(
+        url,
+        headers={**_cs_sb_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+        json={
+            "title": title.strip().upper(),
+            "downloaded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+        timeout=20,
+    )
+    r.raise_for_status()
+
+def _tdl_delete_true_row(sb_sess: requests.Session, row_id: int):
+    url = f"{CROSS_SEED_SB_URL}/rest/v1/cross_seed_items?id=eq.{row_id}"
+    sb_sess.delete(
+        url,
+        headers={**_cs_sb_headers(), "Prefer": "return=minimal"},
+        timeout=20,
+    ).raise_for_status()
+
+def _tdl_run_batch():
+    with _DL_BATCH_LOCK:
+        now_ist = datetime.datetime.now(IST_TZ)
+        skip_wknd, wknd_reason = _tdl_is_last_friday_or_saturday_ist(now_ist)
+        if skip_wknd:
+            print(f"[TORRENT-DL] Skipped today -> {wknd_reason} (preserving freeleech slots).")
+            return
+
+        sb_sess = _make_isolated_session(_cs_sb_headers(), pool_size=4)
+        tr_sess = _make_isolated_session({
+            "Cookie": PRIVATE_TRACKER_COOKIE,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        }, pool_size=4)
+
+        work_dir = f"/tmp/cs_dl_{os.getpid()}_{int(time.time())}"
+        zip_path = f"/tmp/matched_torrents_{os.getpid()}_{int(time.time())}.zip"
+        os.makedirs(work_dir, exist_ok=True)
+        saved_paths: list[str] = []
+
+        try:
+            quota_start_iso = _tdl_ist_quota_start_utc_iso(now_ist)
+            already_done = _tdl_count_downloaded_since(sb_sess, quota_start_iso)
+            remaining_quota = max(0, TORRENT_DL_DAILY_CAP - already_done)
+            if remaining_quota <= 0:
+                print(f"[TORRENT-DL] Daily cap ({TORRENT_DL_DAILY_CAP}) already used for current 09:00 AM IST window.")
+                return
+
+            candidates = _tdl_fetch_true_items(sb_sess, limit=remaining_quota)
+            if not candidates:
+                return
+
+            print(f"[TORRENT-DL] Starting batch: {len(candidates)} candidate(s) | Used today: {already_done}/{TORRENT_DL_DAILY_CAP}.")
+
+            for idx, item in enumerate(candidates, 1):
+                row_id = item["id"]
+                title = (item.get("title") or f"item_{row_id}").strip()
+                topic_url = (item.get("private_tracker_link") or "").strip()
+                if not topic_url:
+                    continue
+
+                try:
+                    topic_full = urllib.parse.urljoin(PRIVATE_TRACKER_SEARCH_URL, topic_url)
+                    r_page = tr_sess.get(topic_full, timeout=25)
+                    if r_page.status_code == 429:
+                        print("[TORRENT-DL] Rate-limited (HTTP 429); stopping batch safely.")
+                        break
+                    if r_page.status_code != 200:
+                        print(f"[TORRENT-DL] Topic HTTP {r_page.status_code} on {title} (kept in DB).")
+                        continue
+
+                    dl_url = _tdl_extract_torrent_url(topic_full, r_page.text)
+                    del r_page
+                    if not dl_url:
+                        print(f"[TORRENT-DL] .torrent link not found on {title} (kept in DB).")
+                        continue
+
+                    time.sleep(1.0)
+                    r_dl = tr_sess.get(dl_url, headers={"Referer": topic_full}, timeout=25)
+                    if r_dl.status_code == 429:
+                        print("[TORRENT-DL] Download rate-limited (HTTP 429); stopping batch safely.")
+                        break
+                    if r_dl.status_code != 200:
+                        print(f"[TORRENT-DL] Download HTTP {r_dl.status_code} on {title} (kept in DB).")
+                        continue
+
+                    payload_bytes = r_dl.content
+                    del r_dl
+                    # Verify valid bencoded .torrent dict
+                    meta_obj = bdecode(payload_bytes)
+                    if not isinstance(meta_obj, dict) or "info" not in meta_obj:
+                        print(f"[TORRENT-DL] Invalid bencode structure on {title} (kept in DB).")
+                        del meta_obj, payload_bytes
+                        continue
+                    del meta_obj
+
+                    fname = _tdl_extract_filename(None, title)
+                    fpath = os.path.join(work_dir, fname)
+                    with open(fpath, "wb") as f:
+                        f.write(payload_bytes)
+                    del payload_bytes
+
+                    # 1) Log in dont_download table, 2) Delete from cross_seed_items
+                    _tdl_record_dont_download(sb_sess, title)
+                    _tdl_delete_true_row(sb_sess, row_id)
+                    saved_paths.append(fpath)
+                    print(f"[TORRENT-DL] [{idx}/{len(candidates)}] Downloaded + Logged + Removed: {fname}")
+
+                except Exception as e:
+                    print(f"[TORRENT-DL] Error on {title} (kept in DB): {e}")
+
+                if idx < len(candidates):
+                    time.sleep(TORRENT_DL_GAP_SECONDS)
+
+            if saved_paths:
+                batch_cnt = len(saved_paths)
+                today_total_done = already_done + batch_cnt
+                remaining_in_db = _tdl_count_remaining_true_items(sb_sess)
+
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for p in saved_paths:
+                        zf.write(p, arcname=os.path.basename(p))
+
+                caption_txt = (
+                    f"📦 <b>Matched Torrents Zip</b>\n"
+                    f"Batch: <b>{batch_cnt}</b> file(s)\n"
+                    f"Downloaded: <b>{today_total_done} / {TORRENT_DL_DAILY_CAP}</b> today (IST 09:00 reset)\n"
+                    f"Remaining TRUE in DB: <b>{remaining_in_db}</b>"
+                )
+                sent_ok = send_telegram_document(zip_path, caption_txt)
+                print(f"[TORRENT-DL] Zip sent to Telegram: {sent_ok} | Today: {today_total_done}/{TORRENT_DL_DAILY_CAP} | Remaining DB: {remaining_in_db}")
+
+        except Exception as batch_err:
+            print(f"[TORRENT-DL] Batch error: {batch_err}")
+        finally:
+            sb_sess.close()
+            tr_sess.close()
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except Exception:
+                    pass
+            gc.collect()
+
+def auto_torrent_downloader_loop():
+    time.sleep(30)
+    if not (CROSS_SEED_SB_URL and CROSS_SEED_SB_KEY and PRIVATE_TRACKER_COOKIE):
+        print("[TORRENT-DL] Missing CROSS_SEED_SB_KEY or PRIVATE_TRACKER_COOKIE; standby.")
+        return
+
+    while True:
+        _tdl_run_batch()
+        time.sleep(TORRENT_DL_POLL_SECONDS)
 
 # =====================================================================
 # FASTAPI ENDPOINTS
@@ -704,6 +1012,7 @@ def start_all():
     threading.Thread(target=ip_watchdog_loop, daemon=True).start()
     threading.Thread(target=telegram_poller, daemon=True).start()
     threading.Thread(target=cross_seed_watcher_loop, daemon=True).start()
+    threading.Thread(target=auto_torrent_downloader_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
