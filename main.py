@@ -1,4 +1,5 @@
 import os
+import io
 import glob
 import time
 import shutil
@@ -20,6 +21,12 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, UploadFile, File, HTTPException
 import uvicorn
 import psutil
+
+try:
+    from PIL import Image
+    _PIL_AVAILABLE = True
+except Exception:
+    _PIL_AVAILABLE = False
 
 app = FastAPI()
 
@@ -854,7 +861,6 @@ def _tdl_fetch_true_items(sb_sess: requests.Session, limit: int) -> list[dict]:
 
 def _tdl_extract_torrent_url(topic_url: str, html_text: str) -> str | None:
     soup = BeautifulSoup(html_text, "html.parser")
-    # F12 selector: <a href="dl.php?t=..." class="dl-stub dl-link">
     for sel in ["a.dl-link[href*='dl.php']", "a.dl-stub[href*='dl.php']", "a[href*='dl.php']"]:
         el = soup.select_one(sel)
         if el and el.get("href"):
@@ -1132,8 +1138,39 @@ def _rss_extract_cover_images(page_sess: requests.Session, topic_url: str) -> li
         print(f"[RSS-IMG] Error on {topic_url}: {e}")
         return []
 
+def _rss_fetch_photo_bytes(img_sess: requests.Session, img_url: str, referer: str) -> tuple[bytes, str] | None:
+    """Downloads image bytes and converts .webp to .jpg when Pillow is available so Telegram accepts it."""
+    try:
+        r = img_sess.get(img_url, headers={"Referer": referer}, timeout=20)
+        if r.status_code != 200 or not r.content:
+            del r
+            return None
+        raw_bytes = r.content
+        del r
+
+        lower_u = img_url.lower().split("?", 1)[0]
+        if lower_u.endswith(".webp") and _PIL_AVAILABLE:
+            try:
+                im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                out_io = io.BytesIO()
+                im.save(out_io, format="JPEG", quality=88)
+                del raw_bytes, im
+                return out_io.getvalue(), "cover.jpg"
+            except Exception:
+                pass
+
+        ext = ".jpg"
+        for cand in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
+            if lower_u.endswith(cand):
+                ext = cand
+                break
+        return raw_bytes, f"cover{ext}"
+    except Exception as e:
+        print(f"[RSS-IMG] Fetch failed for {img_url}: {e}")
+        return None
+
 def send_telegram_rss_alert(title: str, link: str, img_urls: list[str], bot_token: str = CROSS_SEED_BOT_TOKEN, chat_id: str = CROSS_SEED_CHAT_ID) -> bool:
-    """Sends RSS alert with 1 photo (sendPhoto), 2+ photos (sendMediaGroup), or fallback text."""
+    """Uploads 1 photo (sendPhoto multipart), 2+ photos (sendMediaGroup multipart), or fallback text."""
     safe_title = html.escape(title)
     safe_link = html.escape(link)
     caption = (
@@ -1143,47 +1180,94 @@ def send_telegram_rss_alert(title: str, link: str, img_urls: list[str], bot_toke
     )
 
     tg_sess = _make_isolated_session(pool_size=3)
+    img_sess = _make_isolated_session({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }, pool_size=3)
+
     try:
         if len(img_urls) == 1:
-            r = tg_sess.post(
-                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
-                json={
-                    "chat_id": chat_id,
-                    "photo": img_urls[0],
-                    "caption": caption[:1024],
-                    "parse_mode": "HTML",
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
-                return True
+            fetched = _rss_fetch_photo_bytes(img_sess, img_urls[0], link)
+            if fetched:
+                p_bytes, p_name = fetched
+                r = tg_sess.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                    data={
+                        "chat_id": chat_id,
+                        "caption": caption[:1024],
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": (p_name, io.BytesIO(p_bytes), "image/jpeg")},
+                    timeout=25,
+                )
+                del p_bytes
+                if r.status_code == 200:
+                    return True
+                print(f"[RSS-TG] sendPhoto failed ({r.status_code}): {r.text[:120]}")
 
         elif len(img_urls) >= 2:
             media = []
+            files_map = {}
+            bufs = []
             for idx, u in enumerate(img_urls[:10]):
-                item_obj = {
+                fetched = _rss_fetch_photo_bytes(img_sess, u, link)
+                if not fetched:
+                    continue
+                p_bytes, p_name = fetched
+                attach_key = f"photo_{idx}"
+                bio = io.BytesIO(p_bytes)
+                bufs.append(bio)
+                files_map[attach_key] = (f"{attach_key}_{p_name}", bio, "image/jpeg")
+                entry_obj = {
                     "type": "photo",
-                    "media": u,
+                    "media": f"attach://{attach_key}",
                 }
-                if idx == 0:
-                    item_obj["caption"] = caption[:1024]
-                    item_obj["parse_mode"] = "HTML"
-                media.append(item_obj)
+                if not media:
+                    entry_obj["caption"] = caption[:1024]
+                    entry_obj["parse_mode"] = "HTML"
+                media.append(entry_obj)
+                del p_bytes
 
-            r = tg_sess.post(
-                f"https://api.telegram.org/bot{bot_token}/sendMediaGroup",
-                json={
-                    "chat_id": chat_id,
-                    "media": media,
-                },
-                timeout=25,
-            )
-            if r.status_code == 200:
-                return True
+            if len(media) == 1:
+                media[0].pop("media", None)
+                only_key = next(iter(files_map.keys()))
+                r = tg_sess.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                    data={
+                        "chat_id": chat_id,
+                        "caption": caption[:1024],
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": files_map[only_key]},
+                    timeout=25,
+                )
+            elif len(media) >= 2:
+                r = tg_sess.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendMediaGroup",
+                    data={
+                        "chat_id": chat_id,
+                        "media": __import__("json").dumps(media),
+                    },
+                    files=files_map,
+                    timeout=30,
+                )
+            else:
+                r = None
+
+            for b in bufs:
+                b.close()
+            del bufs, files_map, media
+
+            if r is not None:
+                if r.status_code == 200:
+                    return True
+                print(f"[RSS-TG] Album send failed ({r.status_code}): {r.text[:120]}")
+
     except Exception as e:
         print(f"[RSS-TG] Photo send error: {e}")
     finally:
+        img_sess.close()
         tg_sess.close()
+        gc.collect()
 
     return send_telegram_msg(caption, bot_token=bot_token, chat_id=chat_id)
 
