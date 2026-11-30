@@ -11,6 +11,7 @@ import gc
 import html
 import zipfile
 import urllib.parse
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import requests
 from requests.adapters import HTTPAdapter
@@ -51,6 +52,12 @@ PRIVATE_TRACKER_SEARCH_URL = os.environ.get(
 PRIVATE_TRACKER_COOKIE = os.environ.get("PRIVATE_TRACKER_COOKIE", "")
 PRIVATE_TRACKER_PARAM = os.environ.get("PRIVATE_TRACKER_PARAM", "nm")
 
+# RSS Feed URL (Set PRIVATE_TRACKER_RSS_URL in Render Env Vars if custom feed)
+PRIVATE_TRACKER_RSS_URL = os.environ.get(
+    "PRIVATE_TRACKER_RSS_URL",
+    "https://pornolab.net/forum/rss.php",
+).strip()
+
 CROSS_SEED_CYCLE_SECONDS = 21600      # Har 6 ghante
 CROSS_SEED_GAP_SECONDS = 5.0          # Har torrent ke beech 5s gap
 CROSS_SEED_SIZE_TOLERANCE_GB = 1.5
@@ -62,9 +69,9 @@ TORRENT_DL_DAILY_CAP = 40             # 10 slots daily reserve/freeleech ke liye
 TORRENT_DL_GAP_SECONDS = 2.0
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
-# 30-Min Post-Deploy New-Only Tracker Scraper (RSS Jugaad)
-SCRAPE_NEW_INTERVAL_SECONDS = 1800     # Har 30 mins
-SCRAPE_SEED_EXISTING_ON_BOOT = True    # Deploy ke waqt jo pehle se hai usko silent baseline mark kare
+# 30-Min RSS Feed Watcher (New items only, RAM-safe)
+RSS_INTERVAL_SECONDS = 1800           # Har 30 mins
+RSS_SEED_EXISTING_ON_BOOT = True      # Deploy ke waqt jo pehle se feed mein hai usko silent baseline mark kare
 DEPLOY_BOOT_TIME = time.time()
 
 TRACKER_INTERVAL_SECONDS = 1800       # 30 mins
@@ -103,7 +110,7 @@ def _make_isolated_session(headers: dict | None = None, pool_size: int = 10) -> 
 
 
 # =====================================================================
-# DATABASE & RETENTION (SQLITE FOR JOBS & NEW-SCRAPER DEDUPE)
+# DATABASE & RETENTION (SQLITE FOR JOBS & RSS DEDUPE)
 # =====================================================================
 def init_db():
     with _DB_LOCK:
@@ -1029,67 +1036,70 @@ def auto_torrent_downloader_loop():
         time.sleep(TORRENT_DL_POLL_SECONDS)
 
 # =====================================================================
-# THREAD 6: 30-MIN NEW-ONLY TRACKER SCRAPER (POST-DEPLOY ONLY, RAM-SAFE)
+# THREAD 6: 30-MIN RSS FEED WATCHER (NEW ITEMS ONLY, RAM-SAFE)
 # =====================================================================
-def _new_extract_items(base_url: str, html_text: str) -> list[tuple[str, str, str]]:
-    """Returns list of (unique_key, title, topic_url) from tracker listing rows."""
-    soup = BeautifulSoup(html_text, "html.parser")
-    results: list[tuple[str, str, str]] = []
-    seen_in_page: set[str] = set()
+def _rss_parse_entries(xml_text: str) -> list[tuple[str, str, str]]:
+    """Returns list of (unique_key, title, link) for RSS 2.0 and Atom feeds."""
+    entries: list[tuple[str, str, str]] = []
+    seen_in_feed: set[str] = set()
+    root = ET.fromstring(xml_text)
 
-    rows = soup.select("tr.tCenter") or soup.select("table tr")
-    for row in rows:
-        link_el = row.select_one("a.tLink") or row.select_one("a[href*='viewtopic']")
-        if not link_el:
-            continue
+    for item in root.findall(".//item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        guid = (item.findtext("guid") or link or title).strip()
+        if title and (link or guid):
+            key = hashlib.sha256(guid.encode("utf-8", errors="ignore")).hexdigest()[:32]
+            if key not in seen_in_feed:
+                seen_in_feed.add(key)
+                entries.append((key, title, link or guid))
 
-        title = link_el.get_text(" ", strip=True)
-        href = (link_el.get("href") or "").strip()
-        if not title or not href:
-            continue
+    if not entries:
+        for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+            title = (entry.findtext("{http://www.w3.org/2005/Atom}title") or "").strip()
+            link_el = entry.find("{http://www.w3.org/2005/Atom}link")
+            link = (link_el.get("href") if link_el is not None else "") or ""
+            eid = (entry.findtext("{http://www.w3.org/2005/Atom}id") or link or title).strip()
+            if title and (link or eid):
+                key = hashlib.sha256(eid.encode("utf-8", errors="ignore")).hexdigest()[:32]
+                if key not in seen_in_feed:
+                    seen_in_feed.add(key)
+                    entries.append((key, title, link or eid))
 
-        full_url = urllib.parse.urljoin(base_url, href)
-        topic_match = re.search(r"[?&]t=(\d+)", full_url)
-        raw_id = f"topic_{topic_match.group(1)}" if topic_match else full_url
-        key = hashlib.sha256(raw_id.encode("utf-8", errors="ignore")).hexdigest()[:32]
+    del root, seen_in_feed
+    return entries
 
-        if key in seen_in_page:
-            continue
-        seen_in_page.add(key)
-        results.append((key, title, full_url))
-
-    del soup, rows
-    return results
-
-def new_tracker_scraper_loop():
+def rss_watcher_loop():
     init_db()
-    print(f"[NEW-SCRAPER] Worker thread initialized (30m interval, boot={int(DEPLOY_BOOT_TIME)}).")
+    print(f"[RSS] Worker thread initialized (30m interval, boot={int(DEPLOY_BOOT_TIME)}).")
     time.sleep(40)
 
-    if not (PRIVATE_TRACKER_SEARCH_URL and PRIVATE_TRACKER_COOKIE):
-        print("[NEW-SCRAPER] Missing PRIVATE_TRACKER_SEARCH_URL or PRIVATE_TRACKER_COOKIE; standby.")
+    if not PRIVATE_TRACKER_RSS_URL:
+        print("[RSS] PRIVATE_TRACKER_RSS_URL not set; standby.")
         return
 
-    tr_sess = _make_isolated_session({
-        "Cookie": PRIVATE_TRACKER_COOKIE,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    }, pool_size=3)
+    rss_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    if PRIVATE_TRACKER_COOKIE:
+        rss_headers["Cookie"] = PRIVATE_TRACKER_COOKIE
 
-    baseline_seeded = not SCRAPE_SEED_EXISTING_ON_BOOT
+    rss_sess = _make_isolated_session(rss_headers, pool_size=3)
+    baseline_seeded = not RSS_SEED_EXISTING_ON_BOOT
 
     while True:
         cleanup_old_seen_rss()
         try:
-            r = tr_sess.get(PRIVATE_TRACKER_SEARCH_URL, params={"o": "10", "s": "2"}, timeout=25)
+            r = rss_sess.get(PRIVATE_TRACKER_RSS_URL, timeout=25)
             if r.status_code == 429:
-                print("[NEW-SCRAPER] Rate-limited (HTTP 429); sleeping 10m.")
+                print("[RSS] Rate-limited (HTTP 429); sleeping 10m.")
                 del r
                 gc.collect()
                 time.sleep(600)
                 continue
 
             if r.status_code == 200 and r.text:
-                items = _new_extract_items(PRIVATE_TRACKER_SEARCH_URL, r.text)
+                items = _rss_parse_entries(r.text)
                 del r
 
                 if not baseline_seeded:
@@ -1099,36 +1109,36 @@ def new_tracker_scraper_loop():
                             mark_rss_seen(key, title)
                             seeded_cnt += 1
                     baseline_seeded = True
-                    print(f"[NEW-SCRAPER] Post-deploy baseline set ({seeded_cnt} existing items ignored; only newer items will alert).")
+                    print(f"[RSS] Post-deploy baseline set ({seeded_cnt} existing feed items ignored).")
                     del items
                     gc.collect()
-                    time.sleep(SCRAPE_NEW_INTERVAL_SECONDS)
+                    time.sleep(RSS_INTERVAL_SECONDS)
                     continue
 
                 new_sent = 0
-                for key, title, topic_url in reversed(items):
+                for key, title, link in reversed(items):
                     if is_rss_seen(key):
                         continue
                     msg = (
-                        f"🆕 <b>New Tracker Item (Post-Deploy)</b>\n"
+                        f"📡 <b>New RSS Item</b>\n"
                         f"🎬 <b>Title:</b> <code>{html.escape(title)}</code>\n"
-                        f"🔗 <b>Link:</b> {html.escape(topic_url)}"
+                        f"🔗 <b>Link:</b> {html.escape(link)}"
                     )
                     if send_telegram_msg(msg, bot_token=CROSS_SEED_BOT_TOKEN, chat_id=CROSS_SEED_CHAT_ID):
                         mark_rss_seen(key, title)
                         new_sent += 1
                         time.sleep(1.0)
 
-                print(f"[NEW-SCRAPER] 30m check complete: {len(items)} scanned, {new_sent} new sent.")
+                print(f"[RSS] 30m check complete: {len(items)} items in feed, {new_sent} new sent.")
                 del items
             else:
-                print(f"[NEW-SCRAPER] HTTP {r.status_code}")
+                print(f"[RSS] Feed HTTP {r.status_code}")
                 del r
         except Exception as e:
-            print(f"[NEW-SCRAPER] Error: {e}")
+            print(f"[RSS] Error: {e}")
 
         gc.collect()
-        time.sleep(SCRAPE_NEW_INTERVAL_SECONDS)
+        time.sleep(RSS_INTERVAL_SECONDS)
 
 # =====================================================================
 # FASTAPI ENDPOINTS
@@ -1163,7 +1173,7 @@ def start_all():
     threading.Thread(target=telegram_poller, daemon=True).start()
     threading.Thread(target=cross_seed_watcher_loop, daemon=True).start()
     threading.Thread(target=auto_torrent_downloader_loop, daemon=True).start()
-    threading.Thread(target=new_tracker_scraper_loop, daemon=True).start()
+    threading.Thread(target=rss_watcher_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
