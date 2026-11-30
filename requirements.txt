@@ -6,3 +6,4 @@ rich
 beautifulsoup4
 psutil
 python-multipart
+Pillow
