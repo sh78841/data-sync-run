@@ -1036,7 +1036,7 @@ def auto_torrent_downloader_loop():
         time.sleep(TORRENT_DL_POLL_SECONDS)
 
 # =====================================================================
-# THREAD 6: 30-MIN RSS FEED WATCHER (NEW ITEMS ONLY, RAM-SAFE)
+# THREAD 6: 30-MIN RSS FEED WATCHER (TITLE + LINK + COVER IMAGES, RAM-SAFE)
 # =====================================================================
 def _rss_parse_entries(xml_text: str) -> list[tuple[str, str, str]]:
     """Returns list of (unique_key, title, link) for RSS 2.0 and Atom feeds."""
@@ -1069,6 +1069,124 @@ def _rss_parse_entries(xml_text: str) -> list[tuple[str, str, str]]:
     del root, seen_in_feed
     return entries
 
+def _rss_extract_cover_images(page_sess: requests.Session, topic_url: str) -> list[str]:
+    """Extracts main cover/preview image URLs (1 or 2+), skipping spoilers & screenshots/screenlists."""
+    if not topic_url or not topic_url.startswith("http"):
+        return []
+    try:
+        resp = page_sess.get(topic_url, timeout=25)
+        if resp.status_code != 200 or not resp.text:
+            del resp
+            return []
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        del resp
+
+        post_body = (
+            soup.select_one("div.post_body")
+            or soup.select_one("div.post-user-message")
+            or soup.select_one("td.message")
+        )
+        if not post_body:
+            del soup
+            return []
+
+        for sp in post_body.select("div.sp-wrap, div.sp-body, div.spoiler-wrap, div.spoiler-body"):
+            sp.decompose()
+
+        urls: list[str] = []
+        seen_urls: set[str] = set()
+
+        for node in post_body.find_all(["var", "img"]):
+            prev_txt = node.find_previous(string=re.compile(r"Скриншоты\s+и\s+скринлисты|скринлисты|screenshots", re.I))
+            if prev_txt:
+                break
+
+            img_url = ""
+            if node.name == "var":
+                classes = node.get("class") or []
+                if "postImg" not in classes:
+                    continue
+                img_url = (node.get("title") or "").strip()
+                if not img_url:
+                    inner_img = node.select_one("img")
+                    if inner_img:
+                        img_url = (inner_img.get("src") or inner_img.get("data-src") or "").strip()
+            elif node.name == "img":
+                if node.find_parent("var", class_="postImg"):
+                    continue
+                classes = node.get("class") or []
+                if "postImg" in classes:
+                    img_url = (node.get("title") or node.get("src") or "").strip()
+
+            if not img_url or not img_url.startswith("http"):
+                continue
+            full_img = urllib.parse.urljoin(topic_url, img_url)
+            if full_img not in seen_urls:
+                seen_urls.add(full_img)
+                urls.append(full_img)
+
+        del soup, post_body, seen_urls
+        return urls
+    except Exception as e:
+        print(f"[RSS-IMG] Error on {topic_url}: {e}")
+        return []
+
+def send_telegram_rss_alert(title: str, link: str, img_urls: list[str], bot_token: str = CROSS_SEED_BOT_TOKEN, chat_id: str = CROSS_SEED_CHAT_ID) -> bool:
+    """Sends RSS alert with 1 photo (sendPhoto), 2+ photos (sendMediaGroup), or fallback text."""
+    safe_title = html.escape(title)
+    safe_link = html.escape(link)
+    caption = (
+        f"📡 <b>New RSS Item</b>\n"
+        f"🎬 <b>Title:</b> <code>{safe_title}</code>\n"
+        f"🔗 <b>Link:</b> {safe_link}"
+    )
+
+    tg_sess = _make_isolated_session(pool_size=3)
+    try:
+        if len(img_urls) == 1:
+            r = tg_sess.post(
+                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": img_urls[0],
+                    "caption": caption[:1024],
+                    "parse_mode": "HTML",
+                },
+                timeout=20,
+            )
+            if r.status_code == 200:
+                return True
+
+        elif len(img_urls) >= 2:
+            media = []
+            for idx, u in enumerate(img_urls[:10]):
+                item_obj = {
+                    "type": "photo",
+                    "media": u,
+                }
+                if idx == 0:
+                    item_obj["caption"] = caption[:1024]
+                    item_obj["parse_mode"] = "HTML"
+                media.append(item_obj)
+
+            r = tg_sess.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMediaGroup",
+                json={
+                    "chat_id": chat_id,
+                    "media": media,
+                },
+                timeout=25,
+            )
+            if r.status_code == 200:
+                return True
+    except Exception as e:
+        print(f"[RSS-TG] Photo send error: {e}")
+    finally:
+        tg_sess.close()
+
+    return send_telegram_msg(caption, bot_token=bot_token, chat_id=chat_id)
+
 def rss_watcher_loop():
     init_db()
     print(f"[RSS] Worker thread initialized (30m interval, boot={int(DEPLOY_BOOT_TIME)}).")
@@ -1084,7 +1202,7 @@ def rss_watcher_loop():
     if PRIVATE_TRACKER_COOKIE:
         rss_headers["Cookie"] = PRIVATE_TRACKER_COOKIE
 
-    rss_sess = _make_isolated_session(rss_headers, pool_size=3)
+    rss_sess = _make_isolated_session(rss_headers, pool_size=4)
     baseline_seeded = not RSS_SEED_EXISTING_ON_BOOT
 
     while True:
@@ -1119,15 +1237,13 @@ def rss_watcher_loop():
                 for key, title, link in reversed(items):
                     if is_rss_seen(key):
                         continue
-                    msg = (
-                        f"📡 <b>New RSS Item</b>\n"
-                        f"🎬 <b>Title:</b> <code>{html.escape(title)}</code>\n"
-                        f"🔗 <b>Link:</b> {html.escape(link)}"
-                    )
-                    if send_telegram_msg(msg, bot_token=CROSS_SEED_BOT_TOKEN, chat_id=CROSS_SEED_CHAT_ID):
+                    imgs = _rss_extract_cover_images(rss_sess, link)
+                    time.sleep(1.0)
+                    if send_telegram_rss_alert(title, link, imgs, bot_token=CROSS_SEED_BOT_TOKEN, chat_id=CROSS_SEED_CHAT_ID):
                         mark_rss_seen(key, title)
                         new_sent += 1
                         time.sleep(1.0)
+                    del imgs
 
                 print(f"[RSS] 30m check complete: {len(items)} items in feed, {new_sent} new sent.")
                 del items
