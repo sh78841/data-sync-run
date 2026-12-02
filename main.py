@@ -81,6 +81,11 @@ RSS_INTERVAL_SECONDS = 1800           # Har 30 mins
 RSS_SEED_EXISTING_ON_BOOT = True      # Deploy ke waqt jo pehle se feed mein hai usko silent baseline mark kare
 DEPLOY_BOOT_TIME = time.time()
 
+BLOCKED_RES_PATTERN = re.compile(
+    r"(?<!\d)(?:360|480|540|560|720)\s*p(?![a-z0-9])|(?<!\d)(?:360|480|540|560|720)\s*[x×/]\s*\d+",
+    re.IGNORECASE,
+)
+
 TRACKER_INTERVAL_SECONDS = 1800       # 30 mins
 JOB_INTERVAL_SECONDS = 10800          # 3 Hours (10800s)
 DB_FILE = "jobs_cache.db"
@@ -1044,6 +1049,11 @@ def auto_torrent_downloader_loop():
 # =====================================================================
 # THREAD 6: 30-MIN RSS FEED WATCHER (TITLE + LINK + COVER IMAGES, RAM-SAFE)
 # =====================================================================
+def _rss_is_blocked_resolution(title: str) -> bool:
+    if not title:
+        return False
+    return bool(BLOCKED_RES_PATTERN.search(title))
+
 def _rss_parse_entries(xml_text: str) -> list[tuple[str, str, str]]:
     """Returns list of (unique_key, title, link) for RSS 2.0 and Atom feeds."""
     entries: list[tuple[str, str, str]] = []
@@ -1318,8 +1328,13 @@ def rss_watcher_loop():
                     continue
 
                 new_sent = 0
+                skipped_res = 0
                 for key, title, link in reversed(items):
                     if is_rss_seen(key):
+                        continue
+                    if _rss_is_blocked_resolution(title):
+                        mark_rss_seen(key, title)
+                        skipped_res += 1
                         continue
                     imgs = _rss_extract_cover_images(rss_sess, link)
                     time.sleep(1.0)
@@ -1329,7 +1344,10 @@ def rss_watcher_loop():
                         time.sleep(1.0)
                     del imgs
 
-                print(f"[RSS] 30m check complete: {len(items)} items in feed, {new_sent} new sent.")
+                print(
+                    f"[RSS] 30m check complete: {len(items)} items in feed, "
+                    f"{new_sent} new sent, {skipped_res} filtered (360p-720p)."
+                )
                 del items
             else:
                 print(f"[RSS] Feed HTTP {r.status_code}")
