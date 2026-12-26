@@ -76,10 +76,15 @@ TORRENT_DL_DAILY_CAP = 40             # 10 slots daily reserve/freeleech ke liye
 TORRENT_DL_GAP_SECONDS = 2.0
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
-# 30-Min RSS Feed Watcher (New items only, RAM-safe)
-RSS_INTERVAL_SECONDS = 1800           # Har 30 mins
+# 15-Min RSS Feed Watcher (New items only, RAM-safe)
+RSS_INTERVAL_SECONDS = 900            # Har 15 mins
 RSS_SEED_EXISTING_ON_BOOT = True      # Deploy ke waqt jo pehle se feed mein hai usko silent baseline mark kare
 DEPLOY_BOOT_TIME = time.time()
+
+# 15-Min 10GB+ Direct .torrent + Cover + Size Alerter (Zero extra env vars)
+BIG_TORRENT_MIN_GB = 10.0
+BIG_TORRENT_INTERVAL_SECONDS = 900    # Har 15 mins
+BIG_TORRENT_MAX_PER_CYCLE = 8
 
 BLOCKED_RES_PATTERN = re.compile(
     r"(?<!\d)(?:360|480|540|560|720)\s*p(?![a-z0-9])|(?<!\d)(?:360|480|540|560|720)\s*[x×/]\s*\d+",
@@ -235,7 +240,7 @@ def send_telegram_document(file_path: str, caption: str, bot_token: str = CROSS_
                     r = tg_sess.post(
                         url,
                         data={"chat_id": chat_id, "caption": caption[:1024]},
-                        files={"document": (os.path.basename(file_path), f, "application/zip")},
+                        files={"document": (os.path.basename(file_path), f, "application/x-bittorrent")},
                         timeout=60,
                     )
                 if r.status_code == 200:
@@ -1047,7 +1052,7 @@ def auto_torrent_downloader_loop():
         time.sleep(TORRENT_DL_POLL_SECONDS)
 
 # =====================================================================
-# THREAD 6: 30-MIN RSS FEED WATCHER (TITLE + LINK + COVER IMAGES, RAM-SAFE)
+# THREAD 6: 15-MIN RSS FEED WATCHER (TITLE + LINK + COVER IMAGES, RAM-SAFE)
 # =====================================================================
 def _rss_is_blocked_resolution(title: str) -> bool:
     if not title:
@@ -1283,7 +1288,7 @@ def send_telegram_rss_alert(title: str, link: str, img_urls: list[str], bot_toke
 
 def rss_watcher_loop():
     init_db()
-    print(f"[RSS] Worker thread initialized (30m interval, boot={int(DEPLOY_BOOT_TIME)}).")
+    print(f"[RSS] Worker thread initialized ({RSS_INTERVAL_SECONDS}s interval, boot={int(DEPLOY_BOOT_TIME)}).")
     time.sleep(40)
 
     if not PRIVATE_TRACKER_RSS_URL:
@@ -1345,7 +1350,7 @@ def rss_watcher_loop():
                     del imgs
 
                 print(
-                    f"[RSS] 30m check complete: {len(items)} items in feed, "
+                    f"[RSS] Cycle complete: {len(items)} items in feed, "
                     f"{new_sent} new sent, {skipped_res} filtered (360p-720p)."
                 )
                 del items
@@ -1357,6 +1362,231 @@ def rss_watcher_loop():
 
         gc.collect()
         time.sleep(RSS_INTERVAL_SECONDS)
+
+# =====================================================================
+# THREAD 7: 15-MIN 10GB+ DIRECT .TORRENT + COVER + SIZE ALERTER
+# =====================================================================
+def init_big_torrent_db():
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS seen_big_torrents (
+                item_key TEXT PRIMARY KEY,
+                title TEXT,
+                size_gb REAL,
+                sent_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+def cleanup_old_big_torrents():
+    try:
+        with _DB_LOCK:
+            conn = sqlite3.connect(DB_FILE)
+            c = conn.cursor()
+            c.execute("DELETE FROM seen_big_torrents WHERE sent_at < datetime('now', '-7 days')")
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        print(f"[BIG-10G-DB-CLEAN] Error: {e}")
+
+def is_big_torrent_seen(item_key: str) -> bool:
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT 1 FROM seen_big_torrents WHERE item_key = ?", (item_key,))
+        row = c.fetchone()
+        conn.close()
+        return row is not None
+
+def mark_big_torrent_seen(item_key: str, title: str, size_gb: float):
+    with _DB_LOCK:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO seen_big_torrents (item_key, title, size_gb) VALUES (?, ?, ?)",
+            (item_key, title, size_gb),
+        )
+        conn.commit()
+        conn.close()
+
+def _big_parse_size_gb(html_text: str) -> tuple[float | None, str]:
+    soup = BeautifulSoup(html_text, "html.parser")
+    dl_el = soup.select_one("a.dl-link[href*='dl.php'], a.dl-stub[href*='dl.php'], a[href*='dl.php']")
+    search_pool = []
+    if dl_el:
+        parent = dl_el.find_parent(["tr", "div", "p", "li", "td"])
+        if parent:
+            search_pool.append(parent.get_text(" ", strip=True))
+    for sel in ["#tor-size-humn", ".tor-size", "[id*='size']", "[class*='size']"]:
+        for el in soup.select(sel)[:5]:
+            txt = el.get_text(" ", strip=True)
+            if txt:
+                search_pool.append(txt)
+    search_pool.append(soup.get_text(" ", strip=True))
+
+    pattern = re.compile(r"(\d+(?:[.,]\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|ГБ|МБ)", re.IGNORECASE)
+    for blob in search_pool:
+        for m in pattern.finditer(blob):
+            val = float(m.group(1).replace(",", "."))
+            unit = m.group(2).upper()
+            if unit in ("TB", "TIB"):
+                gb = val * 1024.0
+            elif unit in ("MB", "MIB", "МБ"):
+                gb = val / 1024.0
+            else:
+                gb = val
+            if gb >= BIG_TORRENT_MIN_GB:
+                return gb, f"{val:.2f} {unit}"
+    return None, "Unknown"
+
+def _big_fetch_torrent_bytes(sess: requests.Session, topic_url: str, html_text: str, title: str) -> tuple[bytes, str] | None:
+    dl_url = _tdl_extract_torrent_url(topic_url, html_text)
+    if not dl_url:
+        return None
+    r_dl = sess.get(dl_url, headers={"Referer": topic_url}, timeout=25)
+    if r_dl.status_code != 200 or not r_dl.content:
+        return None
+    raw = r_dl.content
+    cd_header = r_dl.headers.get("Content-Disposition")
+    del r_dl
+    try:
+        meta_obj = bdecode(raw)
+        if not isinstance(meta_obj, dict) or "info" not in meta_obj:
+            return None
+        del meta_obj
+    except Exception:
+        return None
+    fname = _tdl_extract_filename(cd_header, title)
+    return raw, fname
+
+def _big_send_cover_and_torrent(
+    title: str,
+    size_label: str,
+    link: str,
+    img_urls: list[str],
+    torrent_bytes: bytes,
+    torrent_name: str,
+):
+    safe_title = html.escape(title)
+    safe_size = html.escape(size_label)
+    safe_link = html.escape(link)
+    caption = (
+        f"🔥 <b>10GB+ Torrent Ready</b>\n"
+        f"🎬 <b>Title:</b> <code>{safe_title}</code>\n"
+        f"📦 <b>Size:</b> <b>{safe_size}</b>\n"
+        f"🔗 <b>Topic:</b> {safe_link}"
+    )
+
+    photo_sent = False
+    if img_urls:
+        img_sess = _make_isolated_session({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        }, pool_size=2)
+        tg_sess = _make_isolated_session(pool_size=2)
+        try:
+            fetched = _rss_fetch_photo_bytes(img_sess, img_urls[0], link)
+            if fetched:
+                p_bytes, p_name = fetched
+                r = tg_sess.post(
+                    f"https://api.telegram.org/bot{CROSS_SEED_BOT_TOKEN}/sendPhoto",
+                    data={
+                        "chat_id": CROSS_SEED_CHAT_ID,
+                        "caption": caption[:1024],
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": (p_name, io.BytesIO(p_bytes), "image/jpeg")},
+                    timeout=25,
+                )
+                del p_bytes
+                photo_sent = (r.status_code == 200)
+        except Exception as e:
+            print(f"[BIG-10G-IMG] Error: {e}")
+        finally:
+            img_sess.close()
+            tg_sess.close()
+
+    if not photo_sent:
+        send_telegram_msg(caption, bot_token=CROSS_SEED_BOT_TOKEN, chat_id=CROSS_SEED_CHAT_ID)
+
+    tmp_dir = f"/tmp/big10g_{os.getpid()}"
+    os.makedirs(tmp_dir, exist_ok=True)
+    t_path = os.path.join(tmp_dir, torrent_name)
+    try:
+        with open(t_path, "wb") as f:
+            f.write(torrent_bytes)
+        send_telegram_document(
+            t_path,
+            f"🧲 <b>{safe_title[:180]}</b> ({safe_size})",
+            bot_token=CROSS_SEED_BOT_TOKEN,
+            chat_id=CROSS_SEED_CHAT_ID,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def big_torrent_alert_loop():
+    init_big_torrent_db()
+    print(f"[BIG-10G] Worker initialized (min={BIG_TORRENT_MIN_GB}GB, interval={BIG_TORRENT_INTERVAL_SECONDS}s).")
+    time.sleep(55)
+
+    if not (PRIVATE_TRACKER_RSS_URL and PRIVATE_TRACKER_COOKIE):
+        print("[BIG-10G] Missing RSS URL or Cookie; standby.")
+        return
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Cookie": PRIVATE_TRACKER_COOKIE,
+    }
+    sess = _make_isolated_session(headers, pool_size=4)
+
+    while True:
+        cleanup_old_big_torrents()
+        sent_cnt = 0
+        try:
+            r = sess.get(PRIVATE_TRACKER_RSS_URL, timeout=25)
+            if r.status_code == 200 and r.text:
+                items = _rss_parse_entries(r.text)
+                del r
+
+                for key, title, link in reversed(items):
+                    if sent_cnt >= BIG_TORRENT_MAX_PER_CYCLE:
+                        break
+                    if is_big_torrent_seen(key) or _rss_is_blocked_resolution(title):
+                        continue
+                    if not link.startswith("http"):
+                        continue
+
+                    time.sleep(1.5)
+                    rp = sess.get(link, timeout=25)
+                    if rp.status_code != 200 or not rp.text:
+                        continue
+
+                    size_gb, size_label = _big_parse_size_gb(rp.text)
+                    if size_gb is None or size_gb < BIG_TORRENT_MIN_GB:
+                        del rp
+                        continue
+
+                    t_pack = _big_fetch_torrent_bytes(sess, link, rp.text, title)
+                    del rp
+                    if not t_pack:
+                        continue
+
+                    t_bytes, t_name = t_pack
+                    imgs = _rss_extract_cover_images(sess, link)
+                    _big_send_cover_and_torrent(title, size_label, link, imgs, t_bytes, t_name)
+                    mark_big_torrent_seen(key, title, size_gb)
+                    sent_cnt += 1
+                    del t_bytes, imgs
+                    time.sleep(2.0)
+
+                print(f"[BIG-10G] Cycle complete: {sent_cnt} new >= {BIG_TORRENT_MIN_GB}GB torrents sent.")
+        except Exception as e:
+            print(f"[BIG-10G] Error: {e}")
+
+        gc.collect()
+        time.sleep(BIG_TORRENT_INTERVAL_SECONDS)
 
 # =====================================================================
 # FASTAPI ENDPOINTS
@@ -1392,6 +1622,7 @@ def start_all():
     threading.Thread(target=cross_seed_watcher_loop, daemon=True).start()
     threading.Thread(target=auto_torrent_downloader_loop, daemon=True).start()
     threading.Thread(target=rss_watcher_loop, daemon=True).start()
+    threading.Thread(target=big_torrent_alert_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
